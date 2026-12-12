@@ -1,54 +1,79 @@
-// Solvability check: for many seeds and every level, the exit must be
-// reachable once doors open in order, and each key reachable before its door.
-import { LEVELS } from './game/src/config.js';
-import { generateLevel, distancesFrom, pathBetween } from './game/src/maze.js';
-import { makeRng } from './game/src/random.js';
+// Solvability proof for Lantern Labyrinth level generation.
+// For many seeds x all levels, simulate a perfect player:
+//   - every key must be reachable with all doors locked (no stranded keys);
+//   - repeatedly: collect reachable keys, open a reachable locked door,
+//     until the exit gate is reachable.
+// Also checks placement sanity (nothing stacked on doors/exit/start).
+// Run: node validate.mjs [seedCount]
 
+import { LEVELS } from './game/src/config.js';
+import { generateLevel } from './game/src/world.js';
+import { reachable, keyOf } from './game/src/maze.js';
+
+const seedCount = Number(process.argv[2] || 300);
 let failures = 0;
-for (let seed = 1; seed <= 300; seed++) {
-  LEVELS.forEach((spec, index) => {
-    const built = generateLevel(spec, makeRng(seed + index * 7919));
-    const { maze, start, exit, doors, keys } = built;
-    if (doors.length !== keys.length) {
-      console.log(`seed ${seed} level ${index + 1}: ${doors.length} doors but ${keys.length} keys`);
+let checked = 0;
+
+for (let seed = 1; seed <= seedCount; seed++) {
+  for (let levelIndex = 0; levelIndex < LEVELS.length; levelIndex++) {
+    checked++;
+    const level = generateLevel(String(seed), levelIndex);
+    const { maze, start, exit, doors, keys } = level;
+    const fail = (why) => {
       failures++;
-    }
-    // Simulate a player: repeatedly grab every reachable key, open doors.
-    const blocked = new Set(doors.map((d) => d.cell.y * maze.cols + d.cell.x));
-    const takenKeys = new Set();
-    let held = 0;
-    for (let round = 0; round < 12; round++) {
-      const reach = distancesFrom(maze, start, blocked);
-      for (const key of keys) {
-        const id = key.cell.y * maze.cols + key.cell.x;
-        if (!takenKeys.has(id) && reach.has(id)) {
-          takenKeys.add(id);
-          held++;
-        }
+      console.error(`FAIL seed=${seed} level=${levelIndex + 1}: ${why}`);
+    };
+
+    if (doors.length !== LEVELS[levelIndex].doors) fail(`expected ${LEVELS[levelIndex].doors} doors, got ${doors.length}`);
+    if (keys.length !== doors.length) fail(`expected ${doors.length} keys, got ${keys.length}`);
+
+    // Placement sanity: no pickup shares a cell with a door, start or exit.
+    const forbidden = new Set([
+      keyOf(start.x, start.y), keyOf(exit.x, exit.y),
+      ...doors.map((d) => keyOf(d.x, d.y)),
+    ]);
+    for (const item of [...keys, ...level.crystals, ...level.flasks, ...level.traps, ...level.pads]) {
+      if (forbidden.has(keyOf(Math.floor(item.x), Math.floor(item.y)))) {
+        fail('pickup placed on a door/start/exit cell');
       }
-      let opened = false;
-      for (const door of doors) {
-        const id = door.cell.y * maze.cols + door.cell.x;
-        if (!blocked.has(id) || held === 0) continue;
-        // Door opens when the player can stand next to it.
-        const near = [[0, 1], [0, -1], [1, 0], [-1, 0]].some(([dx, dy]) => {
-          const nx = door.cell.x + dx;
-          const ny = door.cell.y + dy;
-          return nx >= 0 && ny >= 0 && nx < maze.cols && ny < maze.rows && reach.has(ny * maze.cols + nx);
-        });
-        if (near) {
-          blocked.delete(id);
-          held--;
-          opened = true;
-        }
+    }
+
+    // Fairness invariant: all keys reachable with every door locked.
+    const allLocked = new Set(doors.map((d) => keyOf(d.x, d.y)));
+    const home = reachable(maze, start, allLocked);
+    for (const key of keys) {
+      if (!home.has(keyOf(Math.floor(key.x), Math.floor(key.y)))) {
+        fail('a key is stranded behind a locked door');
       }
-      if (!opened) break;
     }
-    if (!pathBetween(maze, start, exit, blocked)) {
-      console.log(`seed ${seed} level ${index + 1}: exit unreachable (blocked doors left: ${blocked.size})`);
-      failures++;
+
+    // Greedy perfect play: open doors as keys allow until the exit opens up.
+    const open = new Set();
+    const collected = new Set();
+    let keysHeld = 0;
+    let exitReached = false;
+    for (let round = 0; round < 20 && !exitReached; round++) {
+      const blocked = new Set(
+        doors.filter((d) => !open.has(keyOf(d.x, d.y))).map((d) => keyOf(d.x, d.y)),
+      );
+      const region = reachable(maze, start, blocked);
+      if (region.has(keyOf(exit.x, exit.y))) { exitReached = true; break; }
+      keys.forEach((key, i) => {
+        if (!collected.has(i) && region.has(keyOf(Math.floor(key.x), Math.floor(key.y)))) {
+          collected.add(i);
+          keysHeld++;
+        }
+      });
+      // A door is openable when any neighbouring cell is in the region.
+      const door = doors.find((d) => !open.has(keyOf(d.x, d.y))
+        && [[1, 0], [-1, 0], [0, 1], [0, -1]].some(([dx, dy]) => region.has(keyOf(d.x + dx, d.y + dy))));
+      if (!door || keysHeld === 0) break;
+      open.add(keyOf(door.x, door.y));
+      keysHeld--;
     }
-  });
+    if (!exitReached) fail('exit unreachable even for a perfect player');
+  }
 }
-console.log(failures === 0 ? 'ALL LEVELS SOLVABLE (300 seeds x 3 levels)' : `${failures} FAILURES`);
-process.exitCode = failures === 0 ? 0 : 1;
+
+console.log(`checked ${checked} levels (${seedCount} seeds x ${LEVELS.length} levels), failures: ${failures}`);
+process.exit(failures === 0 ? 0 : 1);

@@ -1,170 +1,138 @@
-// Maze generation: recursive backtracker, a little braiding for loops,
-// then keys, doors, crystals, traps and oil placed against the solution path.
-import { shuffle } from './random.js';
+// Maze generation (recursive backtracker + light braiding) and BFS
+// pathfinding over the cell graph. Pure data, no DOM — the validator
+// imports this module directly under Node.
+//
+// A cell is { x, y, walls: [north, east, south, west] } where a true wall
+// blocks movement across that edge. Walls are always mirrored on the
+// neighbour, so either side can be consulted.
 
 export const DIRS = [
-  { dx: 0, dy: -1, wall: 'n', opposite: 's' },
-  { dx: 1, dy: 0, wall: 'e', opposite: 'w' },
-  { dx: 0, dy: 1, wall: 's', opposite: 'n' },
-  { dx: -1, dy: 0, wall: 'w', opposite: 'e' },
+  { dx: 0, dy: -1, wall: 0, opposite: 2 }, // north
+  { dx: 1, dy: 0, wall: 1, opposite: 3 }, // east
+  { dx: 0, dy: 1, wall: 2, opposite: 0 }, // south
+  { dx: -1, dy: 0, wall: 3, opposite: 1 }, // west
 ];
 
-export function cellAt(maze, x, y) {
-  if (x < 0 || y < 0 || x >= maze.cols || y >= maze.rows) return null;
-  return maze.cells[y * maze.cols + x];
-}
+export const keyOf = (x, y) => x + ',' + y;
 
-function carvePassages(cols, rows, rng) {
+export function generateMaze(cols, rows, rng) {
   const cells = [];
   for (let y = 0; y < rows; y++) {
     for (let x = 0; x < cols; x++) {
-      cells.push({ x, y, walls: { n: true, e: true, s: true, w: true }, visited: false });
+      cells.push({ x, y, walls: [true, true, true, true] });
     }
   }
-  const maze = { cols, rows, cells };
-  const stack = [cells[0]];
-  cells[0].visited = true;
+  const at = (x, y) => cells[y * cols + x];
+  const visited = new Set([keyOf(0, 0)]);
+  const stack = [at(0, 0)];
+
+  // Iterative recursive backtracker: carve a spanning tree of corridors.
   while (stack.length > 0) {
     const current = stack[stack.length - 1];
-    const options = DIRS
-      .map((d) => ({ d, next: cellAt(maze, current.x + d.dx, current.y + d.dy) }))
-      .filter((o) => o.next && !o.next.visited);
+    const options = [];
+    for (const dir of DIRS) {
+      const nx = current.x + dir.dx;
+      const ny = current.y + dir.dy;
+      if (nx < 0 || ny < 0 || nx >= cols || ny >= rows) continue;
+      if (!visited.has(keyOf(nx, ny))) options.push({ dir, cell: at(nx, ny) });
+    }
     if (options.length === 0) {
       stack.pop();
       continue;
     }
-    const { d, next } = options[Math.floor(rng() * options.length)];
-    current.walls[d.wall] = false;
-    next.walls[d.opposite] = false;
-    next.visited = true;
-    stack.push(next);
+    const { dir, cell } = rng.pick(options);
+    current.walls[dir.wall] = false;
+    cell.walls[dir.opposite] = false;
+    visited.add(keyOf(cell.x, cell.y));
+    stack.push(cell);
   }
-  return maze;
+
+  // Braiding: knock through a few dead-end walls so the maze has loops.
+  // Loops make chases fair (you can circle a warden) and wrong turns less
+  // punishing, while most of the maze stays a tree.
+  for (const cell of cells) {
+    const open = cell.walls.filter((w) => !w).length;
+    if (open !== 1 || rng.next() > 0.35) continue;
+    const walled = DIRS.filter((dir) => {
+      const nx = cell.x + dir.dx;
+      const ny = cell.y + dir.dy;
+      return cell.walls[dir.wall] && nx >= 0 && ny >= 0 && nx < cols && ny < rows;
+    });
+    if (walled.length === 0) continue;
+    const dir = rng.pick(walled);
+    cell.walls[dir.wall] = false;
+    at(cell.x + dir.dx, cell.y + dir.dy).walls[dir.opposite] = false;
+  }
+
+  return { cols, rows, cells, at };
 }
 
-function braidLoops(maze, rng, fraction) {
-  // Knock down a few interior walls so wrong turns can loop back instead of dead-ending.
-  for (const cell of maze.cells) {
-    if (rng() > fraction) continue;
-    const closed = DIRS.filter((d) => cell.walls[d.wall] && cellAt(maze, cell.x + d.dx, cell.y + d.dy));
-    if (closed.length === 0) continue;
-    const d = closed[Math.floor(rng() * closed.length)];
-    cell.walls[d.wall] = false;
-    cellAt(maze, cell.x + d.dx, cell.y + d.dy).walls[d.opposite] = false;
-  }
-}
-
-// Breadth-first distances over open passages; blocked cells (locked doors) are skipped.
-export function distancesFrom(maze, start, blocked) {
-  const dist = new Map();
+// Cells reachable from `start` without crossing a wall or entering a
+// blocked cell (a locked door). Returns a Map key -> distance in cells.
+export function reachable(maze, start, blocked = new Set()) {
+  const dist = new Map([[keyOf(start.x, start.y), 0]]);
   const queue = [start];
-  dist.set(start.y * maze.cols + start.x, 0);
-  while (queue.length > 0) {
-    const cell = queue.shift();
-    const d0 = dist.get(cell.y * maze.cols + cell.x);
-    for (const d of DIRS) {
-      if (cell.walls[d.wall]) continue;
-      const next = cellAt(maze, cell.x + d.dx, cell.y + d.dy);
-      if (!next || dist.has(next.y * maze.cols + next.x)) continue;
-      if (blocked && blocked.has(next.y * maze.cols + next.x)) continue;
-      dist.set(next.y * maze.cols + next.x, d0 + 1);
-      queue.push(next);
+  for (let head = 0; head < queue.length; head++) {
+    const cell = queue[head];
+    const d = dist.get(keyOf(cell.x, cell.y));
+    for (const dir of DIRS) {
+      if (cell.walls[dir.wall]) continue;
+      const nx = cell.x + dir.dx;
+      const ny = cell.y + dir.dy;
+      if (nx < 0 || ny < 0 || nx >= maze.cols || ny >= maze.rows) continue;
+      const k = keyOf(nx, ny);
+      if (dist.has(k) || blocked.has(k)) continue;
+      dist.set(k, d + 1);
+      queue.push(maze.at(nx, ny));
     }
   }
   return dist;
 }
 
-export function pathBetween(maze, start, goal, blocked) {
-  const dist = distancesFrom(maze, goal, blocked);
-  if (!dist.has(start.y * maze.cols + start.x)) return null;
-  const path = [start];
-  let current = start;
-  while (current !== goal) {
-    const d0 = dist.get(current.y * maze.cols + current.x);
-    const step = DIRS
-      .filter((d) => !current.walls[d.wall])
-      .map((d) => cellAt(maze, current.x + d.dx, current.y + d.dy))
-      .find((next) => next && dist.get(next.y * maze.cols + next.x) === d0 - 1);
-    if (!step) return null;
-    path.push(step);
-    current = step;
+// Shortest cell path from start to goal (inclusive), or null when the goal
+// cannot be reached. Blocked cells are treated as solid.
+export function bfsPath(maze, start, goal, blocked = new Set()) {
+  const startKey = keyOf(start.x, start.y);
+  const goalKey = keyOf(goal.x, goal.y);
+  if (blocked.has(goalKey)) return null;
+  const cameFrom = new Map([[startKey, null]]);
+  const queue = [start];
+  for (let head = 0; head < queue.length; head++) {
+    const cell = queue[head];
+    if (keyOf(cell.x, cell.y) === goalKey) break;
+    for (const dir of DIRS) {
+      if (cell.walls[dir.wall]) continue;
+      const nx = cell.x + dir.dx;
+      const ny = cell.y + dir.dy;
+      if (nx < 0 || ny < 0 || nx >= maze.cols || ny >= maze.rows) continue;
+      const k = keyOf(nx, ny);
+      if (cameFrom.has(k) || blocked.has(k)) continue;
+      cameFrom.set(k, cell);
+      queue.push(maze.at(nx, ny));
+    }
   }
-  return path;
+  if (!cameFrom.has(goalKey)) return null;
+  const path = [];
+  let cursor = maze.at(goal.x, goal.y);
+  while (cursor) {
+    path.push(cursor);
+    cursor = cameFrom.get(keyOf(cursor.x, cursor.y));
+  }
+  return path.reverse();
 }
 
-function farthestCell(maze, dist) {
-  let best = maze.cells[0];
+// The cell farthest (by corridor distance) from `start` — where the exit
+// gate goes, so every level asks for a real journey across the maze.
+export function farthestCell(maze, start) {
+  const dist = reachable(maze, start);
+  let best = start;
   let bestDist = -1;
-  for (const cell of maze.cells) {
-    const d = dist.get(cell.y * maze.cols + cell.x) ?? -1;
+  for (const [k, d] of dist) {
     if (d > bestDist) {
       bestDist = d;
-      best = cell;
+      const [x, y] = k.split(',').map(Number);
+      best = maze.at(x, y);
     }
   }
   return best;
-}
-
-export function generateLevel(spec, rng) {
-  const maze = carvePassages(spec.cols, spec.rows, rng);
-  braidLoops(maze, rng, spec.braid);
-  const start = cellAt(maze, 0, spec.rows - 1);
-  const exit = farthestCell(maze, distancesFrom(maze, start));
-  const solution = pathBetween(maze, start, exit) || [start, exit];
-  const taken = new Set([start, exit].map((c) => c.y * maze.cols + c.x));
-  const claim = (cell) => taken.add(cell.y * maze.cols + cell.x);
-  const free = (cell) => !taken.has(cell.y * maze.cols + cell.x);
-
-  // Doors sit on the solution path. Every key hides in the region reachable
-  // with all doors still locked, so a later door can never strand a key and
-  // the exit always opens once the keys are gathered.
-  const doors = [];
-  const keys = [];
-  const blocked = new Set();
-  for (let i = 0; i < spec.keys; i++) {
-    const at = Math.floor(solution.length * (0.35 + 0.55 * (i / Math.max(1, spec.keys))));
-    let doorCell = solution[Math.min(solution.length - 2, Math.max(2, at))];
-    while (doorCell && !free(doorCell)) doorCell = solution[solution.indexOf(doorCell) + 1];
-    if (!doorCell || doorCell === exit) break;
-    claim(doorCell);
-    doors.push({ cell: doorCell, open: false });
-    blocked.add(doorCell.y * maze.cols + doorCell.x);
-  }
-  const reach = distancesFrom(maze, start, blocked);
-  for (let i = 0; i < doors.length; i++) {
-    let keySpots = maze.cells.filter(
-      (c) => free(c) && reach.has(c.y * maze.cols + c.x) && reach.get(c.y * maze.cols + c.x) > 3,
-    );
-    if (keySpots.length === 0) {
-      keySpots = maze.cells.filter((c) => free(c) && reach.has(c.y * maze.cols + c.x));
-    }
-    if (keySpots.length === 0) break;
-    const keyCell = keySpots[Math.floor(rng() * keySpots.length)];
-    claim(keyCell);
-    keys.push({ cell: keyCell, taken: false });
-  }
-  while (doors.length > keys.length) {
-    // Fewer hiding places than doors: drop the extra door, never lock the exit away.
-    const extra = doors.pop();
-    blocked.delete(extra.cell.y * maze.cols + extra.cell.x);
-    taken.delete(extra.cell.y * maze.cols + extra.cell.x);
-  }
-
-  const scatter = (count) => {
-    const spots = shuffle(rng, maze.cells.filter(free));
-    const chosen = spots.slice(0, count);
-    chosen.forEach(claim);
-    return chosen;
-  };
-  const crystals = scatter(spec.crystals).map((cell) => ({ cell, taken: false }));
-  const traps = scatter(spec.traps).map((cell) => ({ cell, sprung: false }));
-  const flasks = scatter(spec.oilFlasks).map((cell) => ({ cell, taken: false }));
-
-  let pads = [];
-  if (spec.pads > 0) {
-    const pair = scatter(2);
-    if (pair.length === 2) pads = pair.map((cell) => ({ cell }));
-  }
-
-  return { maze, start, exit, solution, doors, keys, crystals, traps, flasks, pads };
 }

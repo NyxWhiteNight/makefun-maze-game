@@ -1,62 +1,54 @@
-// Lantern Labyrinth entry point: canvas setup, fixed-step loop, screen flow.
-import { VIEW } from './config.js';
+// Bootstrap and game loop. Reads ?seed= for a reproducible run and
+// ?shot=title|play|deep|win for the deterministic screenshot states
+// (frozen updates, fixed animation clock).
+
+import { VIEW_W, VIEW_H } from './config.js';
+import { createWorld, update, confirm, togglePause } from './world.js';
 import { createInput } from './input.js';
-import { createGame, updateGame, advance } from './world.js';
-import { render, mazeGeometry } from './render.js';
-import { playSound } from './sound.js';
+import { createSound } from './sound.js';
+import { render, playerScreenPos } from './render.js';
 import { applyShot } from './shots.js';
 
 const canvas = document.getElementById('game');
-canvas.width = VIEW.width;
-canvas.height = VIEW.height;
+canvas.width = VIEW_W;
+canvas.height = VIEW_H;
 const ctx = canvas.getContext('2d');
 const status = document.getElementById('status');
 
-const params = new URLSearchParams(window.location.search);
-const seed = Number.parseInt(params.get('seed') || '7', 10) || 7;
-const game = createGame(seed);
-const shotMode = applyShot(game, params.get('shot'));
-const input = createInput(canvas);
+const params = new URLSearchParams(location.search);
+const seed = params.get('seed') || String(Math.floor(Math.random() * 1e9));
+const shot = params.get('shot');
 
-function pointerVector() {
-  if (!input.pointer || game.screen !== 'play') return null;
-  const geo = mazeGeometry(game);
-  const px = geo.x + game.player.x * geo.cell;
-  const py = geo.y + game.player.y * geo.cell;
-  const dx = input.pointer.x - px;
-  const dy = input.pointer.y - py;
-  if (Math.hypot(dx, dy) < geo.cell * 0.35) return null;
-  return { x: dx, y: dy };
-}
+const world = createWorld(seed);
+if (shot) applyShot(world, shot);
+
+const sound = createSound();
+const input = createInput(canvas, {
+  onConfirm: () => { if (!shot) confirm(world); },
+  onPause: () => { if (!shot) togglePause(world); },
+  onMute: () => {
+    const muted = sound.toggleMute();
+    status.textContent = muted ? 'Sound muted.' : 'Sound on.';
+  },
+});
 
 let last = performance.now();
-let announced = '';
-function frame(nowMs) {
-  const now = nowMs / 1000;
-  const dt = Math.min(0.05, (nowMs - last) / 1000);
-  last = nowMs;
-  const pressed = input.poll();
-
-  if (pressed.has('KeyM')) game.muted = !game.muted;
-  if (pressed.has('KeyP') && (game.screen === 'play' || game.screen === 'paused')) {
-    game.screen = game.screen === 'play' ? 'paused' : 'play';
+let lastStatus = '';
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  if (!shot) {
+    input.poll(playerScreenPos(world));
+    update(world, dt, input);
+    for (const event of world.events.splice(0)) sound.play(event);
+    const line = `${world.level.spec.name}. Score ${world.score}. `
+      + `Lantern oil ${Math.ceil(world.oil)} seconds.`;
+    if (line !== lastStatus) {
+      lastStatus = line;
+      status.textContent = line;
+    }
   }
-  const confirm = pressed.has('Enter') || pressed.has('Space') || pressed.has('Pointer');
-  if (confirm && !shotMode && ['title', 'levelclear', 'won', 'lost'].includes(game.screen)) {
-    advance(game);
-  }
-
-  if (!shotMode) {
-    updateGame(game, input, dt, now, pointerVector());
-    for (const event of game.events) playSound(event, game.muted);
-  }
-  render(ctx, game, shotMode ? 2.4 : now);
-
-  const line = `${game.screen} level ${game.levelIndex + 1} score ${game.score}`;
-  if (line !== announced) {
-    announced = line;
-    status.textContent = line;
-  }
+  render(ctx, world, shot ? 12.34 : now / 1000);
   requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);
